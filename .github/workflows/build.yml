@@ -137,15 +137,35 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslang-tools autoconf automake libtool nasm ninja-build pkg-config
+          sudo apt-get install -y glslang-tools autoconf automake libtool nasm ninja-build pkg-config ccache
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;30.0.16248370" "cmake;3.31.6"
+      - name: Get time zone data
+        run: |
+          # Same data format, from its original author's GitHub release (Eden's own host refuses this runner).
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/tz.zip" https://github.com/lat9nq/tzdb_to_nx/releases/download/221202/221202.zip
+          echo "991cd6fa2230ad4d73b311e67fed1102b53c052840a0432f0b3f8c7171452b77  $RUNNER_TEMP/tz.zip" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/tzdb"
+          unzip -q "$RUNNER_TEMP/tz.zip" -d "$RUNNER_TEMP/tzdb"
+      - name: Reuse finished pieces
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
       - name: Build the app
         working-directory: src/android
         run: |
           set -o pipefail
           chmod +x ./gradlew
-          ./gradlew assembleMainlineRelease --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/build.log"
+          ./gradlew assembleMainlineRelease --no-daemon --stacktrace \
+            -PYUZU_ANDROID_ARGS="-DYUZU_TZDB_PATH=$RUNNER_TEMP/tzdb -DUSE_CCACHE=ON" 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Save finished pieces
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}
       - name: Show the first errors
         if: failure()
         run: |
