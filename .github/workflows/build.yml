@@ -159,7 +159,7 @@ jobs:
           set -o pipefail
           chmod +x ./gradlew
           ./gradlew assembleMainlineRelease --no-daemon --stacktrace \
-            -PYUZU_ANDROID_ARGS="-DYUZU_TZDB_PATH=$RUNNER_TEMP/tzdb -DUSE_CCACHE=ON" 2>&1 | tee "$RUNNER_TEMP/build.log"
+            -PYUZU_ANDROID_ARGS="-DYUZU_TZDB_PATH=$RUNNER_TEMP/tzdb -DUSE_CCACHE=ON -DCCACHE_PATH=ccache" 2>&1 | tee "$RUNNER_TEMP/build.log"
       - name: Save finished pieces
         if: always()
         uses: actions/cache/save@v4
