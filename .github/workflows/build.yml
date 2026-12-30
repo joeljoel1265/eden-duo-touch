@@ -1,0 +1,162 @@
+# Builds "Eden Duo" for Android with one change: on a mirror page, taps on the second screen go to
+# the game's own touchscreen. Eden Duo is GPL-3.0-or-later (https://github.com/igawa6/eden-duo).
+name: Build Eden Duo Touch
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Get Eden Duo
+        uses: actions/checkout@v4
+        with:
+          repository: igawa6/eden-duo
+          ref: 8cac4c685e75de5556ac6cc639c9012b8e504a9b
+          submodules: recursive
+      - name: Add the touch change
+        run: |
+          cat > "$RUNNER_TEMP/touch.patch" <<'PATCH_END'
+          diff --git a/src/android/app/build.gradle.kts b/src/android/app/build.gradle.kts
+          index 9d5282d..b25dfc4 100644
+          --- a/src/android/app/build.gradle.kts
+          +++ b/src/android/app/build.gradle.kts
+          @@ -137,7 +137,9 @@ android {
+                           applicationIdSuffix = ".nightly"
+                           manifestPlaceholders += mapOf("appNameSuffix" to " Nightly")
+                       } else {
+          -                manifestPlaceholders += mapOf("appNameSuffix" to "")
+          +                // Touch build: its own app id, so it installs next to the official Eden Duo.
+          +                applicationIdSuffix = ".touch"
+          +                manifestPlaceholders += mapOf("appNameSuffix" to " Touch")
+                       }
+           
+                       isMinifyEnabled = true
+          diff --git a/src/android/app/src/main/jni/dsmod_native.cpp b/src/android/app/src/main/jni/dsmod_native.cpp
+          index ab2916c..b1996be 100644
+          --- a/src/android/app/src/main/jni/dsmod_native.cpp
+          +++ b/src/android/app/src/main/jni/dsmod_native.cpp
+          @@ -17,6 +17,7 @@
+           #include <set>
+           #include <span>
+           #include <string>
+          +#include <utility>
+           #include <vector>
+           
+           #include <android/native_window_jni.h>
+          @@ -28,6 +29,8 @@
+           #include "common/fs/path_util.h"
+           #include "common/logging.h"
+           #include "frontend_common/content_manager.h"
+          +#include "input_common/drivers/touch_screen.h"
+          +#include "input_common/main.h"
+           #include "core/core.h"
+           #include "core/file_sys/card_image.h"
+           #include "core/file_sys/common_funcs.h"
+          @@ -162,8 +165,64 @@ void ReleaseAuxNativeWindowLocked() {
+               }
+           }
+           
+          +/// Second-screen fingers currently held on the game's own touchscreen (mirror pages only).
+          +/// Guarded by g_aux_mutex. The ids are offset so they never collide with the game window's.
+          +std::set<u32> g_mirror_fingers;
+          +constexpr std::size_t MirrorFingerBase = 1000;
+          +
+          +/// A mirror page shows the game's own picture on the second screen, so a finger on it is a finger
+          +/// on the game: pass it to the emulated touchscreen. A touch that starts on the bars around the
+          +/// picture is ignored; one that slides off the picture is held at its edge. Any finger no longer
+          +/// reported, or a page that stops being a mirror, is released. g_aux_mutex held.
+          +void ForwardMirrorTouchLocked(std::span<const VideoCore::DSMod::AuxTouchPoint> points) {
+          +    auto* const touch_screen = EmulationSession::GetInstance().GetInputSubsystem().GetTouchScreen();
+          +    if (touch_screen == nullptr) {
+          +        g_mirror_fingers.clear();
+          +        return;
+          +    }
+          +    std::set<u32> held;
+          +    if (g_aux_renderer_ready && !points.empty()) {
+          +        auto& aux = SessionSystem().GPU().DSModAux();
+          +        if (aux.mirror_enabled.load(std::memory_order_relaxed) && !aux.HasUi()) {
+          +            const float crop_x = aux.mirror_x.load();
+          +            const float crop_y = aux.mirror_y.load();
+          +            const float crop_w = aux.mirror_w.load();
+          +            const float crop_h = aux.mirror_h.load();
+          +            // The renderer fits the cropped 16:9 frame into the panel and centres it.
+          +            const auto picture = VideoCore::DSMod::FitCompanion(
+          +                aux.width.load(), aux.height.load(),
+          +                static_cast<u32>(std::max(0.0f, crop_w) * 16000.0f),
+          +                static_cast<u32>(std::max(0.0f, crop_h) * 9000.0f),
+          +                VideoCore::DSMod::CompanionRatio::Fit);
+          +            for (const auto& point : points) {
+          +                const bool known = g_mirror_fingers.contains(point.finger_id);
+          +                if (!known && !picture.Contains(point.x, point.y)) {
+          +                    continue;
+          +                }
+          +                const auto [fx, fy] =
+          +                    VideoCore::DSMod::MapWindowPointToRect(point.x, point.y, picture);
+          +                const float x = std::clamp(crop_x + fx * crop_w, 0.0f, 1.0f);
+          +                const float y = std::clamp(crop_y + fy * crop_h, 0.0f, 1.0f);
+          +                if (known) {
+          +                    touch_screen->TouchMoved(x, y, MirrorFingerBase + point.finger_id);
+          +                } else {
+          +                    touch_screen->TouchPressed(x, y, MirrorFingerBase + point.finger_id);
+          +                }
+          +                held.insert(point.finger_id);
+          +            }
+          +        }
+          +    }
+          +    for (const u32 finger : g_mirror_fingers) {
+          +        if (!held.contains(finger)) {
+          +            touch_screen->TouchReleased(MirrorFingerBase + finger);
+          +        }
+          +    }
+          +    g_mirror_fingers = std::move(held);
+          +}
+          +
+           // g_aux_mutex held.
+           bool SetAuxTouchLocked(std::span<const VideoCore::DSMod::AuxTouchPoint> points) {
+          +    ForwardMirrorTouchLocked(points);
+               if (!g_aux_renderer_ready) {
+                   return false;
+               }
+          PATCH_END
+          git apply --verbose "$RUNNER_TEMP/touch.patch"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools autoconf automake libtool nasm ninja-build pkg-config
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;30.0.16248370" "cmake;3.31.6"
+      - name: Build the app
+        working-directory: src/android
+        run: |
+          set -o pipefail
+          chmod +x ./gradlew
+          ./gradlew assembleMainlineRelease --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - name: Show the first errors
+        if: failure()
+        run: |
+          grep -nE "error:|FAILED|What went wrong|CMake Error" -A4 "$RUNNER_TEMP/build.log" | head -80 | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: Publish the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(find src/android/app/build/outputs/apk -name '*.apk' | head -1)
+          test -n "$APK"
+          cp "$APK" EdenDuoTouch.apk
+          gh release create "touch-${{ github.run_number }}" EdenDuoTouch.apk \
+            --repo "${{ github.repository }}" --title "Eden Duo Touch ${{ github.run_number }}" \
+            --notes "Unofficial build of Eden Duo with second-screen touch. Source: igawa6/eden-duo at 8cac4c685e75de5556ac6cc639c9012b8e504a9b plus the patch in this repository's workflow file."
